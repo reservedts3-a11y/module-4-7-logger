@@ -23,6 +23,13 @@ static constexpr gpio_num_t PIN_SCL = GPIO_NUM_9;
 static AT24C32 eeprom;
 static Logger logger;
 
+// Записати лог і повідомити, якщо не вдалося (а не мовчати)
+#define LOG(level, ...)                                              \
+    do {                                                             \
+        if (!logger.write(level, __VA_ARGS__))                       \
+            printf("!! log write FAILED (EEPROM/I2C error)\n");      \
+    } while (0)
+
 // Створити шину I2C (на ESP32 спершу "шина", потім до неї додаються пристрої)
 static i2c_master_bus_handle_t i2c_bus_init()
 {
@@ -62,23 +69,24 @@ extern "C" void app_main(void)   // extern "C": ESP-IDF шукає функці�
 #if DEMO_FILL_1000
     printf("Writing 1000 logs (~10 s)...\n");
     for (int i = 0; i < 1000; i++)
-        logger.write("Info", "fill %d", i);
+        LOG("Info", "fill %d", i);
     logger.printInfo();
 #endif
 
     // --- 2. Запис кількох логів ---
-    logger.write("Info", "Boot");
-    logger.write("Info", "Temp %dC", fake_temp());
-    logger.write("Info", "Pressure %d hPa", fake_pressure());
-    logger.write("Error", "Failed to read memory block");   // задовге — обріжеться до 32 байт
+    LOG("Info", "Boot");
+    LOG("Info", "Temp %dC", fake_temp());
+    LOG("Info", "Pressure %d hPa", fake_pressure());
+    LOG("Error", "Failed to read memory block");   // задовге — обріжеться до 32 байт
 
     // --- 3. Вивід ---
     printf("\n-- info --\n");
     logger.printInfo();
 
     int last = logger.lastNumber();
-    printf("\n-- last 4 (range #%d..#%d) --\n", (last + 996) % 1000, last);
-    logger.printRange((last + 996) % 1000, last);
+    int from = (last - 3 + 1000) % 1000;            // на 3 менше, з переходом через 0: 1 → 998
+    printf("\n-- last 4 (range #%d..#%d) --\n", from, last);
+    logger.printRange(from, last);
 
     printf("\n-- by number: first (#%d) --\n", logger.firstNumber());
     logger.printByNumber(logger.firstNumber());
@@ -91,7 +99,7 @@ extern "C" void app_main(void)   // extern "C": ESP-IDF шукає функці�
     while (true)
     {
         vTaskDelay(pdMS_TO_TICKS(10000));
-        logger.write("Info", "Temp %dC", fake_temp());
+        LOG("Info", "Temp %dC", fake_temp());
         logger.printByNumber(logger.lastNumber());
     }
 }
