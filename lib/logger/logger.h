@@ -30,13 +30,19 @@ public:
     void printInfo();                     // кількість, перший і останній номер
     void printByNumber(int number);       // один лог
     void printRange(int from, int to);    // діапазон, можна через 0: printRange(995, 3)
+    void printLast(int n);                // n найновіших
     void printAll();                      // усі збережені, від старого до нового
 
     bool clear();                         // стерти все (заповнити 0xFF)
 
+    // Номер, менший на k, з урахуванням кола: back(2, 3) → 999
+    static int back(int number, int k) { return ((number - k) % MAX_NUMBER + MAX_NUMBER) % MAX_NUMBER; }
+
 private:
-    static int parseNumber(const uint8_t *raw);   // "#123 ..." → 123, або -1 якщо слот порожній/битий
-    int slotOfNumber(int number) const;           // у якому слоті лежить лог з таким номером
+    static int parseNumber(const uint8_t *raw);    // "#123 ..." → 123, або -1 якщо слот порожній/битий
+    bool readSlot(int slot, uint8_t *raw);          // прочитати слот (з повторами)
+    bool writeSlot(int slot, const uint8_t *raw);   // записати слот і перевірити (з повторами)
+    int slotOfNumber(int number) const;             // у якому слоті лежить лог з таким номером
 
     AT24C32 *ee_ = nullptr;
     int count_   = 0;     // скільки логів

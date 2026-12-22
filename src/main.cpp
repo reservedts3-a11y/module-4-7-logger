@@ -3,22 +3,26 @@
 //
 // Що робить:
 //  1) при старті знаходить у EEPROM останній лог і продовжує нумерацію;
-//  2) пише лог "Boot" і кілька тестових (температура, тиск, помилка);
-//  3) показує: кількість, перший/останній, лог за номером, діапазон;
-//  4) далі кожні 10 с пише "температуру". Натисни RESET — нумерація продовжиться, логи не зникнуть.
+//  2) пише лог "Boot" і кілька тестових (температура, тиск, помилка) і показує їх;
+//  3) кожні 10 с пише "температуру";
+//  4) приймає команди з монітора порту: help, info, show, range, last, all, add, clear.
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/i2c_master.h"
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
 #include "esp_random.h"
 #include "at24c32.h"
 #include "logger.h"
 
-// 1 = один раз записати 1000 логів, щоб побачити перехід #999 → #0 і перезапис по колу
+// 1 = при старті записати 1000 логів, щоб побачити перехід #999 → #0 і перезапис по колу
 #define DEMO_FILL_1000  0
 
 static constexpr gpio_num_t PIN_SDA = GPIO_NUM_8;
 static constexpr gpio_num_t PIN_SCL = GPIO_NUM_9;
+static constexpr uint32_t TEMP_PERIOD_MS = 10000;    // як часто писати "температуру"
 
 static AT24C32 eeprom;
 static Logger logger;
@@ -30,7 +34,13 @@ static Logger logger;
             printf("!! log write FAILED (EEPROM/I2C error)\n");      \
     } while (0)
 
-// Створити шину I2C (на ESP32 спершу "шина", потім до неї додаються пристрої)
+// Імітація датчиків, щоб було що записувати
+static int fake_temp()     { return 20 + (int)(esp_random() % 8); }      // 20..27 °C
+static int fake_pressure() { return 1000 + (int)(esp_random() % 30); }   // 1000..1029 гПа
+
+// ---------- I2C ----------
+
+// На ESP32 спершу створюється "шина", потім до неї додаються пристрої
 static i2c_master_bus_handle_t i2c_bus_init()
 {
     i2c_master_bus_config_t cfg = {};
@@ -46,60 +56,151 @@ static i2c_master_bus_handle_t i2c_bus_init()
     return bus;
 }
 
-// Імітація датчиків, щоб було що записувати
-static int fake_temp()     { return 20 + (int)(esp_random() % 80) / 10; }   // 20..27 °C
-static int fake_pressure() { return 1000 + (int)(esp_random() % 30); }      // 1000..1029 гПа
+// ---------- Консоль (команди з монітора порту) ----------
+
+static void console_init()
+{
+    // Повноцінний драйвер UART0, щоб можна було не лише писати (printf), а й ЧИТАТИ
+    uart_driver_install(UART_NUM_0, 256, 0, 0, nullptr, 0);
+    uart_vfs_dev_use_driver(UART_NUM_0);            // printf тепер теж іде через цей драйвер
+}
+
+// Збирає символи в рядок. Повертає true, коли натиснули Enter (рядок — у buf). Не блокує надовго.
+static bool console_read_line(char *buf, int size, int *len)
+{
+    uint8_t c;
+    while (uart_read_bytes(UART_NUM_0, &c, 1, pdMS_TO_TICKS(20)) == 1)
+    {
+        if (c == '\r' || c == '\n')
+        {
+            if (*len == 0)
+                continue;                           // порожній Enter ігноруємо
+            buf[*len] = '\0';
+            *len = 0;
+            printf("\n");
+            return true;
+        }
+        if ((c == 8 || c == 127) && *len > 0)      // Backspace
+        {
+            (*len)--;
+            printf("\b \b");
+        }
+        else if (c >= 0x20 && c < 0x7F && *len < size - 1)
+        {
+            buf[(*len)++] = (char)c;
+            printf("%c", c);                        // "ехо": монітор сам не показує, що ти друкуєш
+        }
+        fflush(stdout);
+    }
+    return false;
+}
+
+static void print_prompt()
+{
+    printf("> ");
+    fflush(stdout);
+}
+
+static void print_help()
+{
+    printf("Commands:\n"
+           "  info        - count, first and last number\n"
+           "  show N      - log #N\n"
+           "  range A B   - logs #A..#B (can wrap: range 995 3)\n"
+           "  last N      - last N logs\n"
+           "  all         - all stored logs\n"
+           "  add TEXT    - write your own log (Info)\n"
+           "  clear       - erase EEPROM\n");
+}
+
+static void handle_command(const char *cmd)
+{
+    int a, b;
+    if (strcmp(cmd, "help") == 0)
+        print_help();
+    else if (strcmp(cmd, "info") == 0)
+        logger.printInfo();
+    else if (sscanf(cmd, "show %d", &a) == 1)
+        logger.printByNumber(a);
+    else if (sscanf(cmd, "range %d %d", &a, &b) == 2)
+        logger.printRange(a, b);
+    else if (sscanf(cmd, "last %d", &a) == 1)
+        logger.printLast(a);
+    else if (strcmp(cmd, "all") == 0)
+        logger.printAll();
+    else if (strncmp(cmd, "add ", 4) == 0)
+    {
+        LOG("Info", "%s", cmd + 4);
+        logger.printLast(1);
+    }
+    else if (strcmp(cmd, "clear") == 0)
+        printf(logger.clear() ? "EEPROM cleared\n" : "clear FAILED\n");
+    else
+        printf("Unknown command. Type: help\n");
+}
+
+// ---------- Демонстрація ----------
+
+static void write_demo_logs()
+{
+#if DEMO_FILL_1000
+    printf("Writing 1000 logs (~15 s)...\n");
+    for (int i = 0; i < 1000; i++)
+        LOG("Info", "fill %d", i);
+    logger.printInfo();
+#endif
+
+    LOG("Info", "Boot");
+    LOG("Info", "Temp %dC", fake_temp());
+    LOG("Info", "Pressure %d hPa", fake_pressure());
+    LOG("Error", "Failed to read memory block");    // задовге — обріжеться до 32 байт
+
+    printf("\n-- last 4 --\n");
+    logger.printLast(4);
+    printf("\n");
+    logger.printInfo();
+}
 
 extern "C" void app_main(void)   // extern "C": ESP-IDF шукає функцію з C-іменем, а файл у нас .cpp
 {
     vTaskDelay(pdMS_TO_TICKS(2000));                // дати час відкрити монітор порту
+    console_init();
     printf("\n===== Module 4.7: EEPROM logger =====\n");
 
     i2c_master_bus_handle_t bus = i2c_bus_init();
     ESP_ERROR_CHECK(eeprom.begin(bus, 0x50));
 
-    // --- 1. Старт: знайти останній лог ---
-    if (!logger.begin(eeprom))
+    if (!logger.begin(eeprom))                      // знайти останній лог і продовжити з нього
     {
         printf("Logger init failed. Check wiring: SDA=GPIO8, SCL=GPIO9, VCC=3V3.\n");
         return;
     }
     logger.printInfo();
 
-#if DEMO_FILL_1000
-    printf("Writing 1000 logs (~10 s)...\n");
-    for (int i = 0; i < 1000; i++)
-        LOG("Info", "fill %d", i);
-    logger.printInfo();
-#endif
+    write_demo_logs();
 
-    // --- 2. Запис кількох логів ---
-    LOG("Info", "Boot");
-    LOG("Info", "Temp %dC", fake_temp());
-    LOG("Info", "Pressure %d hPa", fake_pressure());
-    LOG("Error", "Failed to read memory block");   // задовге — обріжеться до 32 байт
+    printf("\n");
+    print_help();
+    print_prompt();
 
-    // --- 3. Вивід ---
-    printf("\n-- info --\n");
-    logger.printInfo();
+    // Головний цикл: команди з терміналу + "температура" кожні 10 с
+    char line[64];
+    int len = 0;
+    TickType_t next_temp = xTaskGetTickCount() + pdMS_TO_TICKS(TEMP_PERIOD_MS);
 
-    int last = logger.lastNumber();
-    int from = (last - 3 + 1000) % 1000;            // на 3 менше, з переходом через 0: 1 → 998
-    printf("\n-- last 4 (range #%d..#%d) --\n", from, last);
-    logger.printRange(from, last);
-
-    printf("\n-- by number: first (#%d) --\n", logger.firstNumber());
-    logger.printByNumber(logger.firstNumber());
-
-    printf("\n-- by number: not existing (#%d) --\n", (last + 1) % 1000);
-    logger.printByNumber((last + 1) % 1000);
-
-    // --- 4. Далі — "температура" кожні 10 с ---
-    printf("\n-- every 10 s: new log --\n");
     while (true)
     {
-        vTaskDelay(pdMS_TO_TICKS(10000));
-        LOG("Info", "Temp %dC", fake_temp());
-        logger.printByNumber(logger.lastNumber());
+        if (console_read_line(line, sizeof(line), &len))
+        {
+            handle_command(line);
+            print_prompt();
+        }
+
+        // (int32_t)(a - b) >= 0 — порівняння часу, яке не ламається при переповненні лічильника
+        if ((int32_t)(xTaskGetTickCount() - next_temp) >= 0)
+        {
+            next_temp += pdMS_TO_TICKS(TEMP_PERIOD_MS);
+            LOG("Info", "Temp %dC", fake_temp());   // тихо, щоб не заважати набирати команди
+        }
     }
 }
